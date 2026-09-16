@@ -1,37 +1,50 @@
-import { closeSync, existsSync, fsyncSync, openSync, readFileSync, renameSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import {
+  closeSync,
+  existsSync,
+  fsyncSync,
+  openSync,
+  readFileSync,
+  realpathSync,
+  renameSync,
+  unlinkSync,
+  writeFileSync,
+  writeSync,
+} from "node:fs";
 import path from "node:path";
 import { getClaudeUserConfigFile } from "@/server/paths";
 
 /**
- * Pre-accept the CLI's workspace-trust dialog for a directory cockpit is about
- * to run in unattended.
+ * Record exact-directory authorization for Claude's workspace-trust prompt.
  *
- * The CLI raises "Is this a project you created or one you trust?" the first
- * time it runs in a directory, and cockpit cannot answer it: it types blind,
- * and neither Enter nor the arrow keys dismiss it (both measured against CLI
- * 2.1.248). What happened instead was that start() typed the whole prompt into
- * the dialog, the CLI exited 1 under a second, and the scheduled job reported
- * "went idle without producing any assistant message" with no transcript — a
- * job that had run fine for weeks, on a directory that had quietly lost its
- * trust entry. Diagnosing that took a debug-log dig and a PTY probe, because
- * nothing in the failure mentions trust.
- *
- * Trust lives in the CLI's own `~/.claude.json` under
- * `projects[dir].hasTrustDialogAccepted`; there is no flag or settings key that
- * pre-grants it (the dialog is only skipped in non-interactive `-p` mode, which
- * the PTY runtime is not). So the entry is written directly, before the spawn.
+ * The CLI stores the user's decision in `~/.claude.json` under
+ * `projects[dir].hasTrustDialogAccepted`. Cockpit uses the same entry both to
+ * avoid the prompt and, if the CLI still renders it, to decide whether the PTY
+ * may deliberately select "Yes, I trust this folder". A missing entry never
+ * authorizes keyboard input.
  */
 
-/** Whether the CLI already trusts `dir`, i.e. it will not raise its dialog. */
-export function isDirectoryTrusted(dir: string): boolean {
+/** Return the canonical directory identity covered by the stored grant. */
+export function getTrustedDirectory(dir: string): string | null {
+  let canonicalDir: string;
+  try {
+    canonicalDir = realpathSync(path.resolve(dir));
+  } catch {
+    return null;
+  }
+
   const file = getClaudeUserConfigFile();
-  if (!existsSync(file)) return false;
+  if (!existsSync(file)) return null;
   try {
     const config = JSON.parse(readFileSync(file, "utf-8")) as { projects?: Record<string, { hasTrustDialogAccepted?: boolean }> };
-    return config.projects?.[path.resolve(dir)]?.hasTrustDialogAccepted === true;
+    return config.projects?.[canonicalDir]?.hasTrustDialogAccepted === true ? canonicalDir : null;
   } catch {
-    return false;
+    return null;
   }
+}
+
+/** Whether the CLI already trusts the current identity of `dir`. */
+export function isDirectoryTrusted(dir: string): boolean {
+  return getTrustedDirectory(dir) !== null;
 }
 
 /**
@@ -107,7 +120,7 @@ function writeTrustEntry(dir: string): boolean {
     const config = JSON.parse(readFileSync(file, "utf-8")) as {
       projects?: Record<string, Record<string, unknown>>;
     };
-    const key = path.resolve(dir);
+    const key = realpathSync(path.resolve(dir));
     if (!config.projects) config.projects = {};
     const projects = config.projects;
     const existing = projects[key];

@@ -3,7 +3,19 @@
 // into it, and the run reported "went idle without producing any assistant
 // message" with no transcript and no mention of trust. Cockpit creates those
 // directories, so it grants the trust up front.
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -32,6 +44,11 @@ let prevClaude: string | undefined;
 
 const configFile = () => path.join(claudeHome, ".claude.json");
 const scratchpad = (jobId: string) => path.join(cockpitDir, "jobs", jobId);
+const projectDir = (name: string) => {
+  const dir = path.join(root, "projects", name);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+};
 
 function writeConfig(value: unknown): void {
   writeFileSync(configFile(), JSON.stringify(value, null, 2));
@@ -41,10 +58,10 @@ function readConfig(): { projects?: Record<string, Record<string, unknown>> } {
 }
 
 beforeEach(() => {
-  root = mkdtempSync(path.join(tmpdir(), "cockpit-trust-"));
+  root = realpathSync(mkdtempSync(path.join(tmpdir(), "cockpit-trust-")));
   cockpitDir = path.join(root, "cockpit");
   claudeHome = path.join(root, "home");
-  mkdirSync(path.join(cockpitDir, "jobs"), { recursive: true });
+  mkdirSync(path.join(cockpitDir, "jobs", "job-1"), { recursive: true });
   mkdirSync(claudeHome, { recursive: true });
   prevCockpit = process.env.COCKPIT_CONFIG_DIR;
   prevClaude = process.env.CLAUDE_CONFIG_DIR;
@@ -67,20 +84,37 @@ afterEach(() => {
 describe("trustDirectory and isDirectoryTrusted", () => {
   it("reports an untrusted directory as untrusted, then trusted once granted", () => {
     writeConfig({ projects: {} });
-    const dir = "/home/dev/repos/somewhere";
+    const dir = projectDir("somewhere");
 
     expect(isDirectoryTrusted(dir)).toBe(false);
     expect(trustDirectory(dir)).toBe(true);
     expect(isDirectoryTrusted(dir)).toBe(true);
   });
 
+  it("binds a symlink grant to the directory it named when authorized", () => {
+    writeConfig({ projects: {} });
+    const first = projectDir("first");
+    const second = projectDir("second");
+    const link = path.join(root, "project-link");
+    symlinkSync(first, link);
+
+    expect(trustDirectory(link)).toBe(true);
+    expect(readConfig().projects?.[first]?.hasTrustDialogAccepted).toBe(true);
+
+    unlinkSync(link);
+    symlinkSync(second, link);
+
+    expect(isDirectoryTrusted(link)).toBe(false);
+  });
+
   it("grants a scratchpad and a real project alike", () => {
     writeConfig({ projects: {} });
+    const realProject = projectDir("cockpit");
 
     expect(trustDirectory(scratchpad("job-1"))).toBe(true);
-    expect(trustDirectory("/home/dev/repos/cockpit")).toBe(true);
+    expect(trustDirectory(realProject)).toBe(true);
     expect(readConfig().projects?.[scratchpad("job-1")]?.hasTrustDialogAccepted).toBe(true);
-    expect(readConfig().projects?.["/home/dev/repos/cockpit"]?.hasTrustDialogAccepted).toBe(true);
+    expect(readConfig().projects?.[realProject]?.hasTrustDialogAccepted).toBe(true);
   });
 
   it("creates the projects map when the config has none", () => {
@@ -120,7 +154,7 @@ describe("trustDirectory and isDirectoryTrusted", () => {
   });
 
   it("treats an already-trusted directory as a no-op the caller can still call twice", () => {
-    const dir = "/home/dev/repos/somewhere";
+    const dir = projectDir("somewhere");
     writeConfig({ projects: { [dir]: { hasTrustDialogAccepted: true } } });
 
     expect(trustDirectory(dir)).toBe(false);
@@ -140,7 +174,7 @@ describe("trustDirectory and isDirectoryTrusted", () => {
 // directories. Cockpit's half of the write has to be indivisible.
 describe("the config write cannot be seen half-done", () => {
   it("replaces the file rather than truncating it in place", () => {
-    const dir = "/home/dev/repos/somewhere";
+    const dir = projectDir("somewhere");
     const bulky = {
       projects: Object.fromEntries(Array.from({ length: 400 }, (_, i) => [`/p/${i}`, { lastCost: i, note: "x".repeat(80) }])),
     };
@@ -162,7 +196,8 @@ describe("the config write cannot be seen half-done", () => {
 
   it("leaves no temp file behind", () => {
     writeConfig({ projects: {} });
-    expect(trustDirectory("/home/dev/repos/somewhere")).toBe(true);
+    const dir = projectDir("somewhere");
+    expect(trustDirectory(dir)).toBe(true);
 
     const strays = readdirSync(claudeHome).filter((f) => f.includes("cockpit-tmp"));
     expect(strays).toEqual([]);
@@ -173,12 +208,13 @@ describe("the config write cannot be seen half-done", () => {
   it("falls back to an in-place write when rename cannot be used, and still writes valid JSON", () => {
     renameFails.value = true;
     try {
+      const dir = projectDir("somewhere");
       writeConfig({ projects: { "/keep/me": { lastCost: 9 } } });
       const inoBefore = statSync(configFile()).ino;
-      expect(trustDirectory("/home/dev/repos/somewhere")).toBe(true);
+      expect(trustDirectory(dir)).toBe(true);
 
       const cfg = readConfig();
-      expect(cfg.projects?.["/home/dev/repos/somewhere"]?.hasTrustDialogAccepted).toBe(true);
+      expect(cfg.projects?.[dir]?.hasTrustDialogAccepted).toBe(true);
       expect(cfg.projects?.["/keep/me"]).toEqual({ lastCost: 9 });
       expect(statSync(configFile()).ino, "same file, written through — the unavoidable case").toBe(inoBefore);
       expect(readdirSync(claudeHome).filter((f) => f.includes("cockpit-tmp"))).toEqual([]);

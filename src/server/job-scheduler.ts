@@ -536,6 +536,9 @@ export class JobScheduler {
       maxDurationMinutes: job.maxDurationMinutes ?? 30,
     });
 
+    const jobCwd = job.cwd || getJobScratchpadDir(job.id);
+    mkdirSync(jobCwd, { recursive: true });
+
     if (!acquireJobLock(job.id, runId)) {
       logDiag(job.id, "job:lock-failed", { runId });
       console.log(`[scheduler] skipping job ${job.name}: another process holds the lock`);
@@ -543,8 +546,6 @@ export class JobScheduler {
     }
     logDiag(job.id, "job:lock-acquired", { runId });
 
-    const jobCwd = job.cwd || getJobScratchpadDir(job.id);
-    mkdirSync(getJobScratchpadDir(job.id), { recursive: true });
     // The CLI's trust dialog is one cockpit cannot answer — it would type the
     // prompt into it and die, reporting only "went idle without producing any
     // assistant message". A job runs unattended, so there is nobody to answer

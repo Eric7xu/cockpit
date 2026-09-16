@@ -1,4 +1,5 @@
 import { EventEmitter } from "node:events";
+import { mkdirSync } from "node:fs";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("@/server/job-lock", () => ({
@@ -36,12 +37,15 @@ vi.mock("@/server/issue-storage", () => ({
   loadProjects: vi.fn(() => []),
 }));
 
-const { trustCalls } = vi.hoisted(() => ({ trustCalls: [] as string[] }));
-vi.mock("@/server/workspace-trust", () => ({
-  trustDirectory: (dir: string) => {
+const { trustCalls, trustDirectoryMock } = vi.hoisted(() => ({
+  trustCalls: [] as string[],
+  trustDirectoryMock: vi.fn((dir: string) => {
     trustCalls.push(dir);
     return true;
-  },
+  }),
+}));
+vi.mock("@/server/workspace-trust", () => ({
+  trustDirectory: trustDirectoryMock,
 }));
 
 vi.mock("node:fs", async () => {
@@ -134,6 +138,7 @@ describe("JobScheduler", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -177,6 +182,32 @@ describe("JobScheduler", () => {
       sm.emitEvent({ type: "message_done", message: { content: "Done." } });
       sm.emitStatus("idle");
       await promise;
+    });
+
+    it("creates an absent custom cwd before authorizing it", async () => {
+      const cwd = "/tmp/new-scheduled-project";
+      const job = makeJob({ cwd });
+      const promise = scheduler.executeJob(job);
+
+      await vi.waitFor(() => expect(sm.sendMessage).toHaveBeenCalled());
+      expect(vi.mocked(mkdirSync)).toHaveBeenCalledWith(cwd, { recursive: true });
+      expect(vi.mocked(mkdirSync).mock.invocationCallOrder[0]).toBeLessThan(trustDirectoryMock.mock.invocationCallOrder[0]);
+
+      sm.emitEvent({ type: "message_done", message: { content: "Done." } });
+      sm.emitStatus("idle");
+      await promise;
+    });
+
+    it("does not acquire the job lock when its cwd cannot be created", async () => {
+      vi.mocked(mkdirSync).mockImplementationOnce(() => {
+        throw new Error("EACCES");
+      });
+
+      await expect(scheduler.executeJob(makeJob({ cwd: "/locked/project" }))).rejects.toThrow("EACCES");
+
+      expect(acquireJobLock).not.toHaveBeenCalled();
+      expect(trustDirectoryMock).not.toHaveBeenCalled();
+      expect(sm.createSession).not.toHaveBeenCalled();
     });
 
     it("sets model and thinking level when job specifies them", async () => {
@@ -608,6 +639,7 @@ describe("isToolAllowed (via permission flow)", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -743,6 +775,7 @@ describe("message_done text extraction fallback to blocks", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -793,6 +826,7 @@ describe("job prompt construction", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -881,6 +915,7 @@ describe("Bash tool restriction edge cases", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -982,6 +1017,7 @@ describe("MCP tool permissions (via permission flow)", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -1225,6 +1261,7 @@ describe("inbox output on success", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -1286,6 +1323,7 @@ describe("inbox suppression on cockpit-error reclassification", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -1325,6 +1363,7 @@ describe("tick: missed run handling", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -1470,6 +1509,7 @@ describe("tick: onIssueStatus schedules are event-only, never fired by the 60s t
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
   });
@@ -1505,6 +1545,7 @@ describe("onIssueStatus job trigger: matching (phase 4)", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
     vi.mocked(loadProjects).mockReturnValue([]);
@@ -1604,6 +1645,7 @@ describe("onIssueStatus job trigger: drain-on-completion (phase 4)", () => {
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
     vi.mocked(loadProjects).mockReturnValue([project]);
@@ -1709,6 +1751,7 @@ describe("issue-events wiring: start()/stop() actually subscribe (phase 4)", () 
 
   beforeEach(() => {
     vi.clearAllMocks();
+    trustCalls.length = 0;
     sm = makeMockSessionManager();
     scheduler = new JobScheduler(sm as any);
     vi.mocked(loadProjects).mockReturnValue([]);

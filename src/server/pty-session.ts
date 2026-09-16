@@ -1,4 +1,6 @@
 import { existsSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
+import { Terminal } from "@xterm/xterm";
 import { type IPty, spawn } from "node-pty";
 
 const TEXT_TO_ENTER_DELAY_MS = 300;
@@ -10,7 +12,6 @@ const TEXT_TO_ENTER_DELAY_MS = 300;
 // \x15 land as its own keystroke, processed as kill-line before any text arrives.
 const CLEAR_TO_TEXT_DELAY_MS = 30;
 const TRUST_DIALOG_WINDOW_MS = 5000;
-const REPL_READY_MIN_BYTES = 100;
 const REPL_READY_TIMEOUT_MS = 60_000;
 // The REPL paints its UI in bursts: terminal setup escapes land first (~45
 // bytes), the input box and footer follow a few hundred ms later, then output
@@ -22,11 +23,77 @@ const REPL_READY_TIMEOUT_MS = 60_000;
 const REPL_QUIET_MS = 300;
 const REPL_SETTLE_MAX_MS = 2000;
 const REPL_POLL_MS = 50;
+const SEND_SCREEN_SETTLE_TIMEOUT_MS = 1000;
+const STARTUP_ERROR_MAX_CHARS = 1000;
+
+type TrustDialogSelection = "no" | "yes";
+
+export type WorkspaceTrustAuthorization = {
+  directory: string;
+  isStillAuthorized: () => boolean;
+};
+
+type WorkspaceTrustDialog = {
+  directory: string;
+  selection: TrustDialogSelection;
+};
+
+type DecisionDialogBlock = {
+  lines: string[];
+  start: number;
+  end: number;
+};
+
+type ReplEditor = {
+  end: number;
+  generation: number;
+  start: number;
+};
+
+function stripTerminalControls(value: string): string {
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal OSC sequences
+  const osc = /\x1b\](?:[^\x07\x1b]|\x1b(?!\\))*(?:\x07|\x1b\\|$)/g;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal CSI sequences
+  const csi = /\x1b\[[0-?]*[ -/]*[@-~]/g;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: terminal C1 OSC sequences
+  const c1Osc = /\x9d(?:[^\x07\x1b\x9c]|\x1b(?!\\))*(?:\x07|\x9c|\x1b\\|$)/g;
+  const c1Csi = /\x9b[0-?]*[ -/]*[@-~]/g;
+  // biome-ignore lint/suspicious/noControlCharactersInRegex: remaining C0 and C1 controls
+  const controls = /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+  return value.replace(osc, "").replace(csi, "").replace(c1Osc, "").replace(c1Csi, "").replace(/\r/g, "\n").replace(controls, "");
+}
+
+function redactSensitiveValues(value: string, sensitiveValues: readonly string[]): string {
+  return sensitiveValues
+    .filter((secret) => secret.length >= 4)
+    .sort((left, right) => right.length - left.length)
+    .reduce((redacted, secret) => redacted.split(secret).join("[REDACTED]"), value);
+}
+
+function formatStartupOutput(value: string, sensitiveValues: readonly string[]): string {
+  const redacted = redactSensitiveValues(stripTerminalControls(value), sensitiveValues)
+    .replace(/[─━═┄┅┈┉]{3,}/gu, "")
+    .replace(
+      /["']?([A-Z][A-Z0-9_]*(?:KEY|TOKEN|SECRET|PASSWORD)[A-Z0-9_]*)["']?\s*([=:])\s*(?:"[^"]*"|'[^']*'|[^\s,;}\]]+)/gi,
+      "$1$2[REDACTED]",
+    )
+    .replace(/\b(authorization|proxy-authorization|x-api-key|api-key)\s*:\s*[^\r\n,;]+/gi, "$1: [REDACTED]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [REDACTED]")
+    .replace(/\bsk-ant-[A-Za-z0-9_-]+\b/g, "[REDACTED]");
+  const useful = redacted
+    .split(/\n+/)
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[─━═┄┅┈┉╭╮╰╯│┃┌┐└┘├┤┬┴┼\s]+$/u.test(line))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return useful.length <= STARTUP_ERROR_MAX_CHARS ? useful : `…${useful.slice(-STARTUP_ERROR_MAX_CHARS)}`;
+}
 
 /**
- * The CLI is sitting on its workspace-trust dialog for `cwd` and cockpit cannot
- * answer it. Typed so the session layer can offer the one-click grant instead
- * of surfacing a spawn failure nobody can act on.
+ * The CLI is sitting on its workspace-trust dialog for `cwd` and cockpit is not
+ * authorized to answer it. Typed so the session layer can offer the one-click
+ * grant instead of surfacing a spawn failure nobody can act on.
  */
 export class UntrustedWorkspaceError extends Error {
   constructor(readonly cwd: string) {
@@ -45,6 +112,7 @@ export interface PtySessionOptions {
   rows?: number;
   onData?: (chunk: string) => void;
   onExit?: (info: { exitCode: number; signal?: number }) => void;
+  workspaceTrustAuthorization?: WorkspaceTrustAuthorization;
 }
 
 export class PtySession {
@@ -55,12 +123,23 @@ export class PtySession {
   private exited = false;
   private exitCode: number | null = null;
   private lastDataAt = 0;
+  private pendingScreenWrites = 0;
+  private screenGeneration = 0;
+  private screenRows: string[];
+  private rowGenerations: number[];
+  private sensitiveEnvValues: string[] = [];
+  private ready = false;
+  private screenDisposed = false;
+  private readonly screen: Terminal;
   private readonly opts: PtySessionOptions;
 
   constructor(opts: PtySessionOptions) {
     this.opts = opts;
     this.cols = opts.cols ?? 160;
     this.rows = opts.rows ?? 50;
+    this.screen = new Terminal({ cols: this.cols, rows: this.rows, scrollback: 0 });
+    this.screenRows = Array.from({ length: this.rows }, () => "");
+    this.rowGenerations = Array.from({ length: this.rows }, () => 0);
   }
 
   get pid(): number {
@@ -92,6 +171,9 @@ export class PtySession {
     env.CLAUDE_CODE_RESUME_THRESHOLD_MINUTES = "999999999";
     env.CLAUDE_CODE_RESUME_TOKEN_THRESHOLD = "999999999";
     Object.assign(env, this.opts.env ?? {});
+    this.sensitiveEnvValues = Object.entries(env)
+      .filter(([key, value]) => /KEY|TOKEN|SECRET|PASSWORD/i.test(key) && value.length >= 4)
+      .map(([, value]) => value);
 
     const spawnFile = process.platform === "darwin" ? "/bin/zsh" : bin;
     const spawnArgs = process.platform === "darwin" ? ["-l", "-c", `exec ${[bin, ...args].map(shellQuote).join(" ")}`] : args;
@@ -131,24 +213,37 @@ export class PtySession {
       this.buffer += data;
       this.lastDataAt = Date.now();
       if (this.buffer.length > 64 * 1024) this.buffer = this.buffer.slice(-32 * 1024);
+      this.pendingScreenWrites++;
+      this.screen.write(data, () => {
+        this.pendingScreenWrites--;
+        this.recordScreenWrite();
+      });
       this.opts.onData?.(data);
     });
 
     this.pty.onExit((info) => {
       this.exited = true;
+      this.ready = false;
       this.exitCode = info.exitCode;
       this.opts.onExit?.(info);
       this.pty = null;
+      this.disposeScreen();
     });
 
     await this.handleTrustDialog();
     await this.waitForReplReady();
+    this.ready = true;
   }
 
   async sendText(text: string): Promise<void> {
     const pty = this.requirePty();
+    const clearGeneration = await this.waitForReadyInputScreen();
+    this.requireReadyInputGeneration(clearGeneration);
     pty.write("\x15");
+
     await sleep(CLEAR_TO_TEXT_DELAY_MS);
+    const textGeneration = await this.waitForReadyInputScreen();
+    this.requireReadyInputGeneration(textGeneration);
     // Frame multi-line input as an explicit bracketed paste (\e[200~ … \e[201~) so the
     // REPL keeps every embedded newline as literal content. Written raw, a multi-line
     // burst races the REPL's heuristic paste detection and gets mis-submitted — most
@@ -158,7 +253,10 @@ export class PtySession {
     // never runs on it. Single-line text keeps the exact prior path, which the send
     // tests already prove works.
     pty.write(text.includes("\n") ? `\x1b[200~${text}\x1b[201~` : text);
+
     await sleep(TEXT_TO_ENTER_DELAY_MS);
+    const enterGeneration = await this.waitForReadyInputScreen();
+    this.requireReadyInputGeneration(enterGeneration);
     pty.write("\r");
   }
 
@@ -176,17 +274,26 @@ export class PtySession {
     if (cols === this.cols && rows === this.rows) return;
     this.cols = cols;
     this.rows = rows;
+    this.screen.resize(cols, rows);
+    this.screenGeneration++;
+    this.screenRows = this.readScreenRows();
+    this.rowGenerations = Array.from({ length: rows }, () => this.screenGeneration);
     this.pty.resize(cols, rows);
   }
 
   kill(signal?: string): void {
-    if (!this.pty) return;
+    this.ready = false;
+    if (!this.pty) {
+      this.disposeScreen();
+      return;
+    }
     try {
       this.pty.kill(signal);
     } catch {
       // already dead
     }
     this.pty = null;
+    this.disposeScreen();
   }
 
   private requirePty(): IPty {
@@ -194,87 +301,375 @@ export class PtySession {
     return this.pty;
   }
 
-  private cleanOutput(): string {
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI escape sequences
-    const ansi = /\x1b\[[0-9;]*[a-zA-Z]/g;
-    // biome-ignore lint/suspicious/noControlCharactersInRegex: ANSI extras
-    const extras = /\x1b[>=?][^\x1b]*/g;
-    return this.buffer.replace(ansi, "").replace(extras, "");
+  private async waitForReadyInputScreen(): Promise<number> {
+    const deadline = Date.now() + SEND_SCREEN_SETTLE_TIMEOUT_MS;
+    while (this.pendingScreenWrites > 0 && Date.now() < deadline) {
+      await sleep(REPL_POLL_MS);
+    }
+    const generation = this.screenGeneration;
+    this.requireReadyInputGeneration(generation);
+    return generation;
   }
 
-  /**
-   * Answer the CLI's workspace-trust dialog, or fail naming the directory.
-   *
-   * The Enter below still clears it on CLI versions where Yes is the default
-   * row. On 2.1.248+ nothing cockpit can type does: Enter, arrow keys and a
-   * pre-set `hasTrustDialogAccepted` were each measured against the real CLI.
-   * Trust has to exist in the config before the spawn (which is what
-   * trustDirectory does for a scheduled job's directory before it spawns).
-   *
-   * Failing here is the point. Before this, start() went on to type the whole
-   * prompt into the dialog, the CLI exited 1 under a second, and a scheduled
-   * job reported "went idle without producing any assistant message" — no
-   * transcript, no mention of trust, on a directory it had run in for weeks.
-   */
-  private async handleTrustDialog(): Promise<void> {
-    const deadline = Date.now() + TRUST_DIALOG_WINDOW_MS;
-    let seen = false;
-    while (Date.now() < deadline) {
-      if (this.exited) return;
-      const clean = this.cleanOutput();
-      if (clean.includes("trust") || clean.includes("Yes,")) {
-        this.requirePty().write("\r");
-        seen = true;
+  private requireReadyInputGeneration(generation: number): void {
+    if (this.pendingScreenWrites > 0 || this.screenGeneration !== generation) {
+      throw new Error("Claude terminal screen changed before input could be sent");
+    }
+    if (this.trustDialog()) throw new UntrustedWorkspaceError(this.opts.cwd);
+    if (this.trustDialogMayBeRendering()) throw new UntrustedWorkspaceError(this.opts.cwd);
+    if (this.blockingDialogIsCurrent()) throw new Error("Claude CLI is waiting on an interactive dialog");
+    if (!this.ready || !this.replIsReady()) throw new Error("Claude REPL is not ready for input");
+  }
+
+  private readScreenRows(): string[] {
+    const active = this.screen.buffer.active;
+    return Array.from({ length: this.screen.rows }, (_, row) => active.getLine(row)?.translateToString(true) ?? "");
+  }
+
+  private recordScreenWrite(): void {
+    const rows = this.readScreenRows();
+    const generation = ++this.screenGeneration;
+    this.rowGenerations = rows.map((line, row) => (line === this.screenRows[row] ? (this.rowGenerations[row] ?? 0) : generation));
+    this.screenRows = rows;
+  }
+
+  private rowRangeGeneration(start: number, end: number): number {
+    return Math.max(0, ...this.rowGenerations.slice(start, end + 1));
+  }
+
+  private currentScreen(): string {
+    return this.readScreenRows().join("\n").trimEnd();
+  }
+
+  private screenLines(value = this.currentScreen()): string[] {
+    return value.split("\n");
+  }
+
+  private flatScreen(value = this.currentScreen()): string {
+    return value.replace(/\s+/g, "").toLowerCase();
+  }
+
+  private isTrustDialogFragment(value: string): boolean {
+    const flat = this.flatScreen(value);
+    return (
+      flat.includes("quicksafetycheck:isthisaproject") ||
+      (flat.includes("accessingworkspace:") && (flat.includes("no,exit") || flat.includes("yes,itrustthisfolder")))
+    );
+  }
+
+  private lastMeaningfulRow(lines: readonly string[]): number {
+    for (let index = lines.length - 1; index >= 0; index--) {
+      if (lines[index].trim()) return index;
+    }
+    return -1;
+  }
+
+  private decisionFooterStart(lines: readonly string[], end: number): number | null {
+    for (let start = Math.max(0, end - 2); start <= end; start++) {
+      const flat = lines
+        .slice(start, end + 1)
+        .join("")
+        .replace(/\s+/g, "")
+        .toLowerCase();
+      if (/enterto[a-z]/.test(flat) && flat.endsWith("esctocancel")) return start;
+    }
+    return null;
+  }
+
+  private decisionBlocks(value = this.currentScreen()): DecisionDialogBlock[] {
+    const lines = this.screenLines(value);
+    const end = this.lastMeaningfulRow(lines);
+    const blocks: DecisionDialogBlock[] = [];
+    let blockStart = 0;
+
+    for (let row = 0; row <= end; row++) {
+      const footerStart = this.decisionFooterStart(lines, row);
+      if (footerStart === null) continue;
+      blocks.push({ lines, start: blockStart, end: row });
+      blockStart = row + 1;
+    }
+    return blocks;
+  }
+
+  private currentDecisionBlock(value = this.currentScreen()): DecisionDialogBlock | null {
+    const lines = this.screenLines(value);
+    const end = this.lastMeaningfulRow(lines);
+    const blocks = this.decisionBlocks(value);
+    for (let index = blocks.length - 1; index >= 0; index--) {
+      if (blocks[index].end === end) return blocks[index];
+    }
+    return null;
+  }
+
+  private replEditor(value = this.currentScreen()): ReplEditor | null {
+    const lines = this.screenLines(value);
+    const end = this.lastMeaningfulRow(lines);
+    if (end < 0) return null;
+
+    const separator = (line: string) => {
+      const trimmed = line.trim();
+      return trimmed.length >= 3 && /^[─━═┄┅┈┉]+$/u.test(trimmed);
+    };
+
+    let promptRow = -1;
+    for (let index = end; index >= 0; index--) {
+      if (/^\s*❯(?:\s|$)/u.test(lines[index]) && separator(lines[index - 1] ?? "")) {
+        promptRow = index;
         break;
       }
-      if (clean.length > REPL_READY_MIN_BYTES) break;
-      await sleep(200);
     }
-    if (!seen) return;
-    await sleep(2000);
-    if (this.exited || !this.trustDialogOnScreen()) return;
-    throw new UntrustedWorkspaceError(this.opts.cwd);
+    if (promptRow < 0) return null;
+
+    let lowerSeparatorRow = -1;
+    for (let index = end; index > promptRow; index--) {
+      if (separator(lines[index])) {
+        lowerSeparatorRow = index;
+        break;
+      }
+    }
+    const cursorRow = this.screen.buffer.active.cursorY;
+    if (lowerSeparatorRow < 0 || cursorRow < promptRow || cursorRow >= lowerSeparatorRow) return null;
+
+    const footer = lines
+      .slice(lowerSeparatorRow + 1, end + 1)
+      .join("")
+      .replace(/\s+/g, "")
+      .toLowerCase();
+    if (!footer.includes("shift+tabtocycle") && !footer.includes("manualmodeon") && !footer.includes("pasteagaintoexpand")) {
+      return null;
+    }
+
+    return {
+      end: lowerSeparatorRow,
+      generation: this.rowRangeGeneration(promptRow - 1, end),
+      start: promptRow - 1,
+    };
   }
 
-  /** Whether the trust dialog is what is currently on screen. Matched
-   *  space-blind: the TUI paints each row a character at a time with cursor
-   *  moves between, so the ANSI-stripped screen keeps no spaces inside a row. */
-  private trustDialogOnScreen(): boolean {
-    const flat = this.cleanOutput().replace(/\s+/g, "").toLowerCase();
-    return flat.includes("yes,itrustthisfolder") || flat.includes("isthisaprojectyou");
+  private blockingDialogIsCurrent(value = this.currentScreen()): boolean {
+    if (this.currentDecisionBlock(value)) return true;
+    const editor = this.replEditor(value);
+    return (
+      editor !== null &&
+      this.decisionBlocks(value).some(
+        (block) => block.end < editor.start && this.rowRangeGeneration(block.start, block.end) >= editor.generation,
+      )
+    );
+  }
+
+  private newerTrustContentIsVisible(value: string, editor: ReplEditor): boolean {
+    const lines = this.screenLines(value);
+    const end = this.lastMeaningfulRow(lines);
+    for (let row = 0; row <= end; row++) {
+      const line = this.flatScreen(lines[row]);
+      if (!line.includes("accessingworkspace:") && !line.includes("quicksafetycheck:isthisaproject")) continue;
+      if (row >= editor.start && row <= editor.end) continue;
+      const regionEnd = row < editor.start ? editor.start - 1 : end;
+      if (this.rowRangeGeneration(row, regionEnd) >= editor.generation) return true;
+    }
+    return false;
+  }
+
+  private replIsReady(value = this.currentScreen()): boolean {
+    const editor = this.replEditor(value);
+    return editor !== null && !this.blockingDialogIsCurrent(value) && !this.newerTrustContentIsVisible(value, editor);
+  }
+
+  private trustDialog(value = this.currentScreen()): WorkspaceTrustDialog | null {
+    const currentBlock = this.currentDecisionBlock(value);
+    if (currentBlock) return this.parseTrustDialog(currentBlock);
+
+    const editor = this.replEditor(value);
+    if (!editor) return null;
+    const currentBlocks = this.decisionBlocks(value).filter(
+      (block) => block.end < editor.start && this.rowRangeGeneration(block.start, block.end) >= editor.generation,
+    );
+    for (let index = currentBlocks.length - 1; index >= 0; index--) {
+      const dialog = this.parseTrustDialog(currentBlocks[index]);
+      if (dialog) return dialog;
+    }
+    return null;
+  }
+
+  private parseTrustDialog(block: DecisionDialogBlock): WorkspaceTrustDialog | null {
+    const lines = block.lines.slice(block.start, block.end + 1);
+    const modal = lines.join("\n");
+    const flat = this.flatScreen(modal);
+    const accessAt = flat.indexOf("accessingworkspace:");
+    const questionAt = flat.indexOf("quicksafetycheck:isthisaprojectyoucreatedoroneyoutrust?");
+    const noAt = flat.indexOf("no,exit");
+    const yesAt = flat.indexOf("yes,itrustthisfolder");
+    const enterAt = flat.lastIndexOf("entertoconfirm");
+    const cancelAt = flat.lastIndexOf("esctocancel");
+    const lastChoiceEnd = Math.max(noAt + "no,exit".length, yesAt + "yes,itrustthisfolder".length);
+    if (
+      accessAt < 0 ||
+      questionAt <= accessAt ||
+      noAt <= questionAt ||
+      yesAt <= questionAt ||
+      enterAt <= Math.max(noAt, yesAt) ||
+      cancelAt <= enterAt ||
+      flat.slice(lastChoiceEnd, enterAt) !== ""
+    ) {
+      return null;
+    }
+
+    const selectedNo = /❯\s*(?:\d+\.\s*)?no,\s*exit/i.test(modal);
+    const selectedYes = /❯\s*(?:\d+\.\s*)?yes,\s*i\s*trust\s*this\s*folder/i.test(modal);
+    if (selectedNo === selectedYes) return null;
+
+    const accessLine = lines.findIndex((line) => /accessing\s*workspace\s*:/i.test(line));
+    if (accessLine < 0) return null;
+
+    const pathParts: string[] = [];
+    const colonAt = lines[accessLine].indexOf(":");
+    const sameLine = colonAt >= 0 ? lines[accessLine].slice(colonAt + 1).trim() : "";
+    if (sameLine) pathParts.push(sameLine);
+    for (let index = accessLine + 1; index < lines.length; index++) {
+      if (/quick\s*safety\s*check/i.test(lines[index])) break;
+      const part = lines[index].trim();
+      if (part) pathParts.push(part);
+    }
+    const directory = pathParts.join("").trim();
+    if (!directory) return null;
+
+    return { directory, selection: selectedYes ? "yes" : "no" };
+  }
+
+  private trustDialogMayBeRendering(): boolean {
+    const value = this.currentScreen();
+    const editor = this.replEditor(value);
+    if (editor && this.newerTrustContentIsVisible(value, editor)) return true;
+
+    const lines = this.screenLines(value);
+    const end = this.lastMeaningfulRow(lines);
+    return this.isTrustDialogFragment(lines.slice(Math.max(0, end - 9), end + 1).join("\n"));
+  }
+
+  private trustDialogIsAuthorized(dialog: WorkspaceTrustDialog): boolean {
+    const authorization = this.opts.workspaceTrustAuthorization;
+    if (!authorization || !path.isAbsolute(dialog.directory)) return false;
+    try {
+      return realpathSync(dialog.directory) === authorization.directory && authorization.isStillAuthorized();
+    } catch {
+      return false;
+    }
+  }
+
+  private requireAuthorizedTrustDialog(selection?: TrustDialogSelection): WorkspaceTrustDialog {
+    const dialog = this.trustDialog();
+    if (!dialog || (selection && dialog.selection !== selection) || !this.trustDialogIsAuthorized(dialog)) {
+      throw new UntrustedWorkspaceError(this.opts.cwd);
+    }
+    return dialog;
+  }
+
+  private async handleTrustDialog(): Promise<void> {
+    const deadline = Date.now() + TRUST_DIALOG_WINDOW_MS;
+    while (Date.now() < deadline) {
+      if (this.exited) return;
+      if (this.pendingScreenWrites > 0) {
+        await sleep(REPL_POLL_MS);
+        continue;
+      }
+      const dialog = this.trustDialog();
+      if (dialog) {
+        if (!this.trustDialogIsAuthorized(dialog)) throw new UntrustedWorkspaceError(this.opts.cwd);
+        await this.confirmAuthorizedTrust(dialog.selection);
+        return;
+      }
+      if (this.replIsReady()) return;
+      await sleep(REPL_POLL_MS);
+    }
+
+    if (this.trustDialogMayBeRendering()) throw new UntrustedWorkspaceError(this.opts.cwd);
+  }
+
+  private async confirmAuthorizedTrust(selection: TrustDialogSelection): Promise<void> {
+    if (selection === "no") {
+      this.requireAuthorizedTrustDialog("no");
+      this.requirePty().write("\x1b[B");
+      const selected = await this.waitForTrustSelection();
+      if (selected !== "yes") throw new UntrustedWorkspaceError(this.opts.cwd);
+    }
+
+    this.requireAuthorizedTrustDialog("yes");
+    this.requirePty().write("\r");
+    await this.waitForTrustDialogToClear();
+  }
+
+  private async waitForTrustSelection(): Promise<TrustDialogSelection | null> {
+    const deadline = Date.now() + TRUST_DIALOG_WINDOW_MS;
+    while (Date.now() < deadline) {
+      if (this.exited) return null;
+      if (this.pendingScreenWrites === 0) {
+        const dialog = this.trustDialog();
+        if (dialog?.selection === "yes" && this.trustDialogIsAuthorized(dialog)) return "yes";
+      }
+      await sleep(REPL_POLL_MS);
+    }
+    return null;
+  }
+
+  private async waitForTrustDialogToClear(): Promise<void> {
+    const deadline = Date.now() + TRUST_DIALOG_WINDOW_MS;
+    while (Date.now() < deadline) {
+      if (this.exited) return;
+      if (this.pendingScreenWrites === 0) {
+        if (this.replIsReady()) return;
+        const dialog = this.trustDialog();
+        if (dialog && !this.trustDialogIsAuthorized(dialog)) throw new UntrustedWorkspaceError(this.opts.cwd);
+      }
+      await sleep(REPL_POLL_MS);
+    }
+    throw new UntrustedWorkspaceError(this.opts.cwd);
   }
 
   private async waitForReplReady(): Promise<void> {
     const deadline = Date.now() + REPL_READY_TIMEOUT_MS;
     const failIfExited = () => {
       if (this.exited) {
-        throw new Error(`claude exited during startup (code=${this.exitCode}, output=${this.cleanOutput().slice(0, 200)})`);
+        throw new Error(
+          `claude exited during startup (code=${this.exitCode}, output=${formatStartupOutput(this.buffer, this.sensitiveEnvValues)})`,
+        );
       }
     };
     while (Date.now() < deadline) {
       failIfExited();
-      if (this.cleanOutput().length >= REPL_READY_MIN_BYTES) {
-        await this.waitForPaintToSettle();
-        failIfExited();
-        return;
+      if (this.pendingScreenWrites === 0) {
+        const dialog = this.trustDialog();
+        if (dialog) {
+          if (!this.trustDialogIsAuthorized(dialog)) throw new UntrustedWorkspaceError(this.opts.cwd);
+          await this.confirmAuthorizedTrust(dialog.selection);
+          failIfExited();
+          continue;
+        }
+        if (this.replIsReady()) {
+          await this.waitForPaintToSettle();
+          failIfExited();
+          if (this.pendingScreenWrites === 0 && this.replIsReady()) return;
+        }
       }
       await sleep(REPL_POLL_MS);
     }
-    const clean = this.cleanOutput();
     throw new Error(
-      `Timed out after ${REPL_READY_TIMEOUT_MS}ms waiting for claude REPL (got ${clean.length} bytes: ${clean.slice(0, 200)})`,
+      `Timed out after ${REPL_READY_TIMEOUT_MS}ms waiting for claude REPL (output=${formatStartupOutput(this.buffer, this.sensitiveEnvValues)})`,
     );
   }
 
-  /** Wait for the REPL to stop emitting, capped so a chatty startup can never
-   *  stall a spawn longer than the flat settle this replaced. */
   private async waitForPaintToSettle(): Promise<void> {
     const cap = Date.now() + REPL_SETTLE_MAX_MS;
     while (Date.now() < cap) {
       if (this.exited) return;
-      if (Date.now() - this.lastDataAt >= REPL_QUIET_MS) return;
+      if (this.pendingScreenWrites === 0 && Date.now() - this.lastDataAt >= REPL_QUIET_MS) return;
       await sleep(REPL_POLL_MS);
     }
+  }
+
+  private disposeScreen(): void {
+    if (this.screenDisposed) return;
+    this.screenDisposed = true;
+    this.screen.dispose();
   }
 }
 

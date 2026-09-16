@@ -8,6 +8,7 @@ import { newPermissionRequestId, translateHookEvent } from "./hook-event-transla
 import type { HookRouter, PermissionDecision, SessionHookHandler } from "./hook-router";
 import { PtySession } from "./pty-session";
 import { countTranscriptMessages } from "./transcript";
+import { getTrustedDirectory } from "./workspace-trust";
 
 export interface PtyRuntimeOptions {
   sessionId: string;
@@ -145,12 +146,19 @@ export class PtyRuntime {
     this.settingsPath = settingsPath;
     logDiag(sessionId, "pty:hooks-ready", { elapsedMs: Date.now() - startAt });
 
+    const trustedDirectory = getTrustedDirectory(cwd);
     this.pty = new PtySession({
       cwd,
       settingsPath,
       env: { ...env, ...(this.opts.extraEnv ?? {}) },
       extraArgs: this.opts.extraArgs,
       bin: this.opts.claudeBin,
+      workspaceTrustAuthorization: trustedDirectory
+        ? {
+            directory: trustedDirectory,
+            isStillAuthorized: () => getTrustedDirectory(cwd) === trustedDirectory,
+          }
+        : undefined,
       onData: (chunk) => {
         this.scanForErrors(chunk);
         this.opts.onPtyData?.(chunk);
@@ -164,38 +172,36 @@ export class PtyRuntime {
 
     try {
       await this.pty.start();
+      logDiag(sessionId, "pty:process-started", { pid: this.pid, elapsedMs: Date.now() - startAt });
+      this.ptyOutputBuffer = "";
+
+      if (initialText) {
+        await this.deliverInitialPrompt(initialText);
+      }
+
+      logDiag(sessionId, "pty:start-complete", { elapsedMs: Date.now() - startAt });
+      this.fetchInitData();
     } catch (err) {
       logDiag(sessionId, "pty:process-start-failed", {
         elapsedMs: Date.now() - startAt,
         error: err instanceof Error ? err.message : String(err),
       });
+      this.pty?.kill();
+      this.pty = null;
       await this.cleanup();
       throw err;
     }
-    logDiag(sessionId, "pty:process-started", { pid: this.pid, elapsedMs: Date.now() - startAt });
-    // The REPL is up, so everything painted getting here is history — including
-    // the trust dialog handleTrustDialog already answered. Left in the buffer it
-    // reads as a live dialog to blockingDialogOnScreen for the whole window
-    // before the first hook clears it, which refused the session's first message.
-    this.ptyOutputBuffer = "";
-
-    if (initialText) {
-      await this.deliverInitialPrompt(initialText);
-    }
-
-    logDiag(sessionId, "pty:start-complete", { elapsedMs: Date.now() - startAt });
-    this.fetchInitData();
   }
 
   /**
    * Type the first prompt into the freshly spawned TUI and confirm the CLI
-   * accepted it. waitForReplReady is only a heuristic (first 100 bytes plus a
-   * 2s settle), so on a slow or quiet machine the input box may not be live
-   * when the keystrokes land and they are swallowed with no error. Without a
-   * check the turn never starts and the only backstop is the caller's watchdog,
-   * which for scheduled jobs is a silent 30-60 minute timeout with an empty
-   * transcript. Resend until the UserPromptSubmit hook confirms acceptance,
-   * then fail fast so the job reports an error instead of hanging.
+   * accepted it. A positive REPL footer proves no startup dialog is current,
+   * but the input can still be swallowed while the TUI transitions into the
+   * live editor. Without an acceptance check the turn never starts and the only
+   * backstop is the caller's watchdog, which for scheduled jobs is a silent
+   * 30-60 minute timeout with an empty transcript. Resend until the
+   * UserPromptSubmit hook confirms acceptance, then fail fast so the job reports
+   * an error instead of hanging.
    */
   private async deliverInitialPrompt(text: string): Promise<void> {
     const { sessionId } = this.opts;
@@ -218,16 +224,26 @@ export class PtyRuntime {
         throw new Error("claude exited before the initial prompt was delivered");
       }
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let acceptPrompt = () => {};
       const accepted = new Promise<boolean>((resolve) => {
-        this.promptAccepted = () => resolve(true);
+        acceptPrompt = () => resolve(true);
+        this.promptAccepted = acceptPrompt;
         timer = setTimeout(() => resolve(false), CONFIRM_TIMEOUT_MS);
       });
+      const clearAcceptance = () => {
+        if (timer) clearTimeout(timer);
+        if (this.promptAccepted === acceptPrompt) this.promptAccepted = null;
+      };
       const attemptAt = Date.now();
       logDiag(sessionId, "pty:deliver-attempt", { attempt, screenBefore: this.recentScreen() });
-      await pty.sendText(text);
+      try {
+        await pty.sendText(text);
+      } catch (error) {
+        clearAcceptance();
+        throw error;
+      }
       const ok = await accepted;
-      if (timer) clearTimeout(timer);
-      this.promptAccepted = null;
+      clearAcceptance();
       if (ok) {
         logDiag(sessionId, "pty:deliver-accepted", { attempt, waitedMs: Date.now() - attemptAt });
         return;
@@ -276,7 +292,11 @@ export class PtyRuntime {
 
   async sendText(text: string): Promise<void> {
     if (!this.pty) throw new Error("PtyRuntime not started");
-    await this.pty.sendText(text);
+    try {
+      await this.pty.sendText(text);
+    } catch (error) {
+      this.reportInputFailure("command", error);
+    }
   }
 
   /**
@@ -334,15 +354,26 @@ export class PtyRuntime {
         return;
       }
       let timer: ReturnType<typeof setTimeout> | null = null;
+      let acceptPrompt = () => {};
       const accepted = new Promise<boolean>((resolve) => {
-        this.promptAccepted = () => resolve(true);
+        acceptPrompt = () => resolve(true);
+        this.promptAccepted = acceptPrompt;
         timer = setTimeout(() => resolve(false), CONFIRM_MS);
       });
+      const clearAcceptance = () => {
+        if (timer) clearTimeout(timer);
+        if (this.promptAccepted === acceptPrompt) this.promptAccepted = null;
+      };
       const attemptAt = Date.now();
-      await pty.sendText(text);
+      try {
+        await pty.sendText(text);
+      } catch (error) {
+        clearAcceptance();
+        this.reportInputFailure("message", error);
+        return;
+      }
       const ok = await accepted;
-      if (timer) clearTimeout(timer);
-      this.promptAccepted = null;
+      clearAcceptance();
 
       if (ok || turnStarted()) {
         logDiag(sessionId, "pty:user-send-confirmed", { attempt, waitedMs: Date.now() - attemptAt, viaHook: ok });
@@ -906,6 +937,17 @@ export class PtyRuntime {
       .map((line) => line.replace(/[─━│┌┐└┘]/g, "").trim())
       .find((line) => line.length > 3);
     return title ? title.slice(0, 120) : "an interactive prompt";
+  }
+
+  private reportInputFailure(kind: "message" | "command", error: unknown): void {
+    const detail = error instanceof Error ? error.message : String(error);
+    logDiag(this.opts.sessionId, "pty:input-refused", { kind, error: detail });
+    this.promptAccepted = null;
+    this.emitApiError(
+      `Your ${kind} was not sent because the Claude CLI input screen changed or was not ready. Nothing was sent. ` +
+        "Return the CLI to its prompt, then send it again.",
+      { keepScreen: true },
+    );
   }
 
   /** Force the turn idle and surface `errMsg`. Shared by the coded-error debounce and the 1M-credits path. */

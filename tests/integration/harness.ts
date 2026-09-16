@@ -13,7 +13,7 @@
 
 import { type ChildProcess, spawn } from "node:child_process";
 import { randomBytes, scryptSync } from "node:crypto";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -146,7 +146,7 @@ export async function startHarness(opts: HarnessOptions = {}): Promise<Harness> 
     trustWorkDir(dir: string) {
       const file = path.join(claudeDir, ".claude.json");
       const config = JSON.parse(readFileSync(file, "utf-8")) as { projects?: Record<string, unknown> };
-      config.projects = { ...(config.projects ?? {}), [path.resolve(dir)]: { hasTrustDialogAccepted: true } };
+      config.projects = { ...(config.projects ?? {}), [realpathSync(dir)]: { hasTrustDialogAccepted: true } };
       writeFileSync(file, JSON.stringify(config, null, 2));
     },
     async stop() {

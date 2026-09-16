@@ -9,11 +9,21 @@ const ptySessionMock = vi.hoisted(() => ({
   sendText: vi.fn().mockResolvedValue(undefined),
   sendKey: vi.fn(),
   kill: vi.fn(),
+  options: [] as Array<Record<string, unknown>>,
 }));
+
+const workspaceTrustMock = vi.hoisted(() => ({
+  getTrustedDirectory: vi.fn().mockReturnValue(null),
+}));
+
+vi.mock("@/server/workspace-trust", () => workspaceTrustMock);
 
 vi.mock("@/server/pty-session", () => ({
   PtySession: class {
     pid = 4321;
+    constructor(options: Record<string, unknown>) {
+      ptySessionMock.options.push(options);
+    }
     start() {
       return ptySessionMock.start();
     }
@@ -87,7 +97,36 @@ describe("PtyRuntime initial-prompt delivery", () => {
     ptySessionMock.start.mockClear().mockResolvedValue(undefined);
     ptySessionMock.sendText.mockClear().mockResolvedValue(undefined);
     ptySessionMock.kill.mockClear();
+    ptySessionMock.options = [];
+    workspaceTrustMock.getTrustedDirectory.mockReset().mockReturnValue(null);
     transcriptMock.count = 0;
+  });
+
+  it.each([null, "/tmp/job"])("passes canonical workspace trust authorization=%s to the PTY", async (trustedDirectory) => {
+    workspaceTrustMock.getTrustedDirectory.mockReturnValue(trustedDirectory);
+    const { runtime } = makeRuntime();
+
+    await runtime.start();
+
+    expect(workspaceTrustMock.getTrustedDirectory).toHaveBeenCalledWith("/tmp/job");
+    const authorization = ptySessionMock.options.at(-1)?.workspaceTrustAuthorization as
+      | { directory: string; isStillAuthorized: () => boolean }
+      | undefined;
+    if (!trustedDirectory) {
+      expect(authorization).toBeUndefined();
+    } else {
+      expect(authorization?.directory).toBe(trustedDirectory);
+      expect(authorization?.isStillAuthorized()).toBe(true);
+    }
+  });
+
+  it("kills the PTY when startup rejects", async () => {
+    ptySessionMock.start.mockRejectedValueOnce(new Error("startup failed"));
+    const { runtime } = makeRuntime();
+
+    await expect(runtime.start()).rejects.toThrow("startup failed");
+
+    expect(ptySessionMock.kill).toHaveBeenCalledTimes(1);
   });
 
   afterEach(() => {
@@ -202,6 +241,31 @@ describe("PtyRuntime interactive user send (sendUserText)", () => {
 
     expect(ptySessionMock.sendText).toHaveBeenCalledTimes(1);
     expect(ptySessionMock.sendText).toHaveBeenCalledWith("hello");
+  });
+
+  it("surfaces a low-level message-send rejection and returns the turn to idle", async () => {
+    vi.useFakeTimers();
+    const { runtime, onError, onEvents } = await startedRuntime();
+    ptySessionMock.sendText.mockRejectedValueOnce(new Error("Claude REPL is not ready for input"));
+
+    await runtime.sendUserText("hello");
+
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("message was not sent"));
+    expect(onEvents.mock.calls.some((call) => call[0][0]?.type === "message_done")).toBe(true);
+    expect((runtime as unknown as { promptAccepted: unknown }).promptAccepted).toBeNull();
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("surfaces a low-level raw-command rejection instead of silently losing it", async () => {
+    vi.useFakeTimers();
+    const { runtime, onError, onEvents } = await startedRuntime();
+    ptySessionMock.sendText.mockRejectedValueOnce(new Error("Claude CLI is waiting on an interactive dialog"));
+
+    await runtime.sendText("/compact");
+
+    expect(onError).toHaveBeenCalledWith(expect.stringContaining("command was not sent"));
+    expect(onEvents.mock.calls.some((call) => call[0][0]?.type === "message_done")).toBe(true);
+    expect(vi.getTimerCount()).toBe(0);
   });
 
   // The reported bug: the REPL swallows the keystrokes, so the message is never

@@ -17,6 +17,10 @@ vi.mock("@/server/debug-logger", () => ({
   isDebugEnabled: () => false,
 }));
 
+vi.mock("@/server/workspace-trust", () => ({
+  getTrustedDirectory: vi.fn().mockReturnValue(null),
+}));
+
 vi.mock("@/server/pty-session", () => ({
   PtySession: class {
     pid = 4321;

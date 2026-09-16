@@ -84,9 +84,7 @@ class ClaudePtyProcess implements HarnessProcess {
     this.cleanupAttachments();
     const attachments = writeAttachments(images, documents);
     this.attachmentPaths.push(...attachments);
-    this.runtime.sendUserText(buildPtyText(text, attachments)).catch(() => {
-      // best effort — mirrors the original swallow-and-log-only behavior
-    });
+    void this.runtime.sendUserText(buildPtyText(text, attachments));
   }
 
   interrupt(): void {
@@ -115,7 +113,7 @@ class ClaudePtyProcess implements HarnessProcess {
 
   sendRawCommand(cmd: string): boolean {
     if (!this.runtime.isAlive) return false;
-    this.runtime.sendText(cmd).catch(() => {});
+    void this.runtime.sendText(cmd);
     return true;
   }
 }
