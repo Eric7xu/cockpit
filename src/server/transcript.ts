@@ -1,7 +1,8 @@
-import { createReadStream, existsSync, readFileSync } from "node:fs";
+import { closeSync, createReadStream, existsSync, fstatSync, openSync, readdirSync, readFileSync, readSync, realpathSync } from "node:fs";
 import { open, readdir, readFile, stat, unlink, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { createInterface } from "node:readline";
+import { StringDecoder } from "node:string_decoder";
 import { v4 as uuidv4 } from "uuid";
 import { extractTextFiles } from "@/lib/paste-detect";
 import { getClaudeDir } from "@/server/paths";
@@ -58,25 +59,232 @@ interface TranscriptEntry {
   };
 }
 
+const PROJECT_KEY_MAX_LENGTH = 200;
+const TRANSCRIPT_METADATA_CHUNK_BYTES = 64 * 1024;
+const TRANSCRIPT_METADATA_MAX_BYTES = 2 * 1024 * 1024;
+
+function canonicalizeCwd(cwd: string): string {
+  const resolved = path.resolve(cwd);
+  const suffix: string[] = [];
+  let current = resolved;
+
+  while (true) {
+    try {
+      return path.join(realpathSync(current), ...suffix.reverse());
+    } catch {
+      const parent = path.dirname(current);
+      if (parent === current) return resolved;
+      suffix.push(path.basename(current));
+      current = parent;
+    }
+  }
+}
+
+function hashProjectPath(cwd: string): string {
+  let hash = 0;
+  for (let index = 0; index < cwd.length; index++) {
+    hash = ((hash << 5) - hash + cwd.charCodeAt(index)) | 0;
+  }
+  return Math.abs(hash).toString(36);
+}
+
+function getProjectKey(cwd: string): string {
+  const canonicalCwd = canonicalizeCwd(cwd);
+  const sanitized = canonicalCwd.replace(/[^a-zA-Z0-9]/g, "-");
+  if (sanitized.length <= PROJECT_KEY_MAX_LENGTH) return sanitized;
+  return `${sanitized.slice(0, PROJECT_KEY_MAX_LENGTH)}-${hashProjectPath(canonicalCwd)}`;
+}
+
+function findJsonStringEnd(input: string, start: number): number {
+  let escaped = false;
+  for (let index = start + 1; index < input.length; index++) {
+    const char = input[index];
+    if (escaped) {
+      escaped = false;
+    } else if (char === "\\") {
+      escaped = true;
+    } else if (char === '"') {
+      return index;
+    }
+  }
+  return -1;
+}
+
+function extractCwdFromPartialJson(input: string): string | null {
+  let depth = 0;
+  for (let index = 0; index < input.length; index++) {
+    const char = input[index];
+    if (char === "{" || char === "[") {
+      depth++;
+      continue;
+    }
+    if (char === "}" || char === "]") {
+      depth--;
+      continue;
+    }
+    if (char !== '"') continue;
+
+    const end = findJsonStringEnd(input, index);
+    if (end === -1) return null;
+    if (depth === 1) {
+      let colon = end + 1;
+      while (/\s/.test(input[colon] ?? "")) colon++;
+      if (input[colon] === ":") {
+        let valueStart = colon + 1;
+        while (/\s/.test(input[valueStart] ?? "")) valueStart++;
+        if (input.slice(index + 1, end) === "cwd" && input[valueStart] === '"') {
+          const valueEnd = findJsonStringEnd(input, valueStart);
+          if (valueEnd === -1) return null;
+          try {
+            const cwd = JSON.parse(input.slice(valueStart, valueEnd + 1));
+            return typeof cwd === "string" && cwd ? cwd : null;
+          } catch {
+            return null;
+          }
+        }
+      }
+    }
+    index = end;
+  }
+  return null;
+}
+
+function extractTopLevelCwd(input: string): string | null {
+  const lines = input.split(/\r?\n/);
+  for (let index = 0; index < lines.length; index++) {
+    const line = lines[index];
+    if (!line.trim()) continue;
+    if (index === lines.length - 1 && !input.endsWith("\n")) {
+      const cwd = extractCwdFromPartialJson(line);
+      if (cwd) return cwd;
+      continue;
+    }
+    try {
+      const entry = JSON.parse(line) as { cwd?: unknown };
+      if (typeof entry.cwd === "string" && entry.cwd) return entry.cwd;
+    } catch {}
+  }
+  return null;
+}
+
+function extractLastRelocatedCwd(input: string): string | null {
+  const lines = input.split(/\r?\n/);
+  for (let index = lines.length - 1; index >= 0; index--) {
+    const line = lines[index];
+    if (!line.includes('"relocatedCwd"')) continue;
+    try {
+      const entry = JSON.parse(line) as { type?: unknown; relocatedCwd?: unknown };
+      if (entry.type === "relocated" && typeof entry.relocatedCwd === "string" && entry.relocatedCwd) {
+        return entry.relocatedCwd;
+      }
+    } catch {}
+  }
+  return null;
+}
+
+function readTranscriptCwd(filePath: string): string | null {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, "r");
+    const buffer = Buffer.alloc(TRANSCRIPT_METADATA_CHUNK_BYTES);
+    const decoder = new StringDecoder("utf-8");
+    let input = "";
+    let offset = 0;
+    let initialCwd: string | null = null;
+
+    while (offset < TRANSCRIPT_METADATA_MAX_BYTES) {
+      const length = Math.min(buffer.length, TRANSCRIPT_METADATA_MAX_BYTES - offset);
+      const bytesRead = readSync(fd, buffer, 0, length, offset);
+      if (bytesRead <= 0) break;
+      input += decoder.write(buffer.subarray(0, bytesRead));
+      initialCwd = extractTopLevelCwd(input);
+      if (initialCwd) break;
+      offset += bytesRead;
+      if (bytesRead < length) break;
+    }
+    if (!initialCwd) {
+      input += decoder.end();
+      initialCwd = extractTopLevelCwd(input);
+    }
+
+    const size = fstatSync(fd).size;
+    const tailLength = Math.min(size, TRANSCRIPT_METADATA_CHUNK_BYTES);
+    const tail = Buffer.alloc(tailLength);
+    const tailBytes = readSync(fd, tail, 0, tailLength, size - tailLength);
+    return extractLastRelocatedCwd(tail.toString("utf-8", 0, tailBytes)) ?? initialCwd;
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {}
+    }
+  }
+}
+
+const resolvedTranscriptPaths = new Map<string, string>();
+
+function transcriptMatchesCwd(filePath: string, canonicalCwd: string): boolean {
+  const transcriptCwd = readTranscriptCwd(filePath);
+  return transcriptCwd !== null && canonicalizeCwd(transcriptCwd) === canonicalCwd;
+}
+
+export function resolveTranscriptPath(sessionId: string, cwd: string): string | null {
+  const canonicalCwd = canonicalizeCwd(cwd);
+  const cacheKey = JSON.stringify([getClaudeDir(), sessionId, canonicalCwd]);
+  const cached = resolvedTranscriptPaths.get(cacheKey);
+  if (cached) {
+    if (existsSync(cached) && transcriptMatchesCwd(cached, canonicalCwd)) return cached;
+    resolvedTranscriptPaths.delete(cacheKey);
+  }
+
+  const expectedPath = getTranscriptPath(sessionId, canonicalCwd);
+  if (existsSync(expectedPath) && transcriptMatchesCwd(expectedPath, canonicalCwd)) {
+    resolvedTranscriptPaths.set(cacheKey, expectedPath);
+    return expectedPath;
+  }
+
+  const projectsDir = path.join(getClaudeDir(), "projects");
+  if (!existsSync(projectsDir)) return null;
+
+  let projectDirs: string[];
+  try {
+    projectDirs = readdirSync(projectsDir);
+  } catch {
+    return null;
+  }
+
+  const filename = `${sessionId}.jsonl`;
+  for (const projectDir of projectDirs) {
+    const candidate = path.join(projectsDir, projectDir, filename);
+    if (candidate === expectedPath || !existsSync(candidate)) continue;
+    if (transcriptMatchesCwd(candidate, canonicalCwd)) {
+      resolvedTranscriptPaths.set(cacheKey, candidate);
+      return candidate;
+    }
+  }
+  return null;
+}
+
 export function getTranscriptPath(sessionId: string, cwd: string): string {
-  const projectKey = cwd.replace(/[/.]/g, "-");
-  return path.join(getClaudeDir(), "projects", projectKey, `${sessionId}.jsonl`);
+  return path.join(getClaudeDir(), "projects", getProjectKey(cwd), `${sessionId}.jsonl`);
 }
 
 export function transcriptExists(sessionId: string, cwd: string): boolean {
-  return existsSync(getTranscriptPath(sessionId, cwd));
+  return resolveTranscriptPath(sessionId, cwd) !== null;
 }
 
 export async function deleteTranscript(sessionId: string, cwd: string): Promise<boolean> {
-  const fp = getTranscriptPath(sessionId, cwd);
-  if (!existsSync(fp)) return false;
+  const fp = resolveTranscriptPath(sessionId, cwd);
+  if (!fp) return false;
   await unlink(fp);
   return true;
 }
 
 export function countTranscriptMessages(sessionId: string, cwd: string): number {
-  const fp = getTranscriptPath(sessionId, cwd);
-  if (!existsSync(fp)) return 0;
+  const fp = resolveTranscriptPath(sessionId, cwd);
+  if (!fp) return 0;
   try {
     const raw = readFileSync(fp, "utf-8");
     let count = 0;
@@ -225,8 +433,8 @@ export async function readMoreLines(
 }
 
 export async function loadLastUsage(sessionId: string, cwd: string): Promise<{ used: number; total: number } | null> {
-  const fp = getTranscriptPath(sessionId, cwd);
-  if (!existsSync(fp)) return null;
+  const fp = resolveTranscriptPath(sessionId, cwd);
+  if (!fp) return null;
 
   const raw = await readFile(fp, "utf-8");
   const lines = raw.split(/\r?\n/).filter((l) => l.trim());
@@ -295,8 +503,8 @@ export interface TokenTotals {
  */
 export async function sumTranscriptUsage(sessionId: string, cwd: string): Promise<TokenTotals> {
   const totals: TokenTotals = { input: 0, output: 0, cacheRead: 0, cacheCreate: 0 };
-  const fp = getTranscriptPath(sessionId, cwd);
-  if (!existsSync(fp)) return totals;
+  const fp = resolveTranscriptPath(sessionId, cwd);
+  if (!fp) return totals;
   const raw = await readFile(fp, "utf-8");
   for (const line of raw.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -639,8 +847,8 @@ const TAIL_LINES = 150;
 const _PAGE_SIZE = 50;
 
 export async function loadTranscript(sessionId: string, cwd: string, options?: { tailLines?: number }): Promise<TranscriptResult> {
-  const fp = getTranscriptPath(sessionId, cwd);
-  if (!existsSync(fp)) return { messages: [], byteOffset: 0, totalSize: 0, lastUsage: null };
+  const fp = resolveTranscriptPath(sessionId, cwd);
+  if (!fp) return { messages: [], byteOffset: 0, totalSize: 0, lastUsage: null };
 
   const t0 = performance.now();
   const tailCount = options?.tailLines;
@@ -751,7 +959,8 @@ function promptFromLine(line: string): string | null {
 }
 
 export async function loadPromptHistory(sessionId: string, cwd: string, limit = PROMPT_HISTORY_LIMIT): Promise<string[]> {
-  const fp = getTranscriptPath(sessionId, cwd);
+  const fp = resolveTranscriptPath(sessionId, cwd);
+  if (!fp) return [];
   let size: number;
   try {
     size = (await stat(fp)).size;
@@ -814,7 +1023,8 @@ export async function loadMoreMessages(
 ): Promise<{ messages: ChatMessage[]; newByteOffset: number }> {
   if (byteOffset <= 0) return { messages: [], newByteOffset: 0 };
 
-  const fp = getTranscriptPath(sessionId, cwd);
+  const fp = resolveTranscriptPath(sessionId, cwd);
+  if (!fp) return { messages: [], newByteOffset: 0 };
   const t0 = performance.now();
   const { lines, newByteOffset } = await readMoreLines(fp, byteOffset, targetLines || TAIL_LINES);
   const tRead = performance.now();
@@ -1157,11 +1367,14 @@ export async function findTranscriptFile(sessionId: string): Promise<string | nu
   }
 
   const filename = `${sessionId}.jsonl`;
+  let match: string | null = null;
   for (const dir of projectDirs) {
     const filePath = path.join(projectsDir, dir, filename);
-    if (existsSync(filePath)) return filePath;
+    if (!existsSync(filePath)) continue;
+    if (match) return null;
+    match = filePath;
   }
-  return null;
+  return match;
 }
 
 export interface ThinkingCheckResult {

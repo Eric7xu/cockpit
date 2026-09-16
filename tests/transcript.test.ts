@@ -1,10 +1,11 @@
-import { existsSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readdirSync, readSync, realpathSync } from "node:fs";
 import { open, readdir, readFile, stat, writeFile } from "node:fs/promises";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   checkNonAnthropicThinking,
   findSessionCwd,
   findTranscriptFile,
+  getTranscriptPath,
   globalSearch,
   listAllTranscriptFiles,
   loadLastUsage,
@@ -19,7 +20,17 @@ import {
 } from "@/server/transcript";
 
 vi.mock("node:os", () => ({ homedir: () => "/home/user" }));
-vi.mock("node:fs", () => ({ existsSync: vi.fn(), createReadStream: vi.fn() }));
+vi.mock("node:fs", () => ({
+  closeSync: vi.fn(),
+  existsSync: vi.fn(),
+  fstatSync: vi.fn(),
+  createReadStream: vi.fn(),
+  openSync: vi.fn(),
+  readFileSync: vi.fn(),
+  readSync: vi.fn(),
+  readdirSync: vi.fn(),
+  realpathSync: vi.fn((candidate: string) => candidate),
+}));
 vi.mock("node:fs/promises", () => ({
   readFile: vi.fn(),
   readdir: vi.fn(),
@@ -36,13 +47,91 @@ function jsonl(...entries: Record<string, unknown>[]): string {
   return entries.map((e) => JSON.stringify(e)).join("\n");
 }
 
+function mockSyncFiles(contentsByPath: Record<string, string>, fallbackCwd?: string): void {
+  const pathsByFd = new Map<number, string>();
+  let nextFd = 10;
+  (openSync as any).mockImplementation((filePath: string) => {
+    const fd = nextFd++;
+    pathsByFd.set(fd, filePath);
+    return fd;
+  });
+  (fstatSync as any).mockImplementation((fd: number) => {
+    const filePath = pathsByFd.get(fd);
+    const fallback = fallbackCwd ? jsonl({ type: "user", cwd: fallbackCwd }) : "";
+    return { size: Buffer.byteLength(filePath ? (contentsByPath[filePath] ?? fallback) : "", "utf-8") };
+  });
+  (readSync as any).mockImplementation((fd: number, buffer: Buffer, bufferOffset: number, length: number, position: number) => {
+    const filePath = pathsByFd.get(fd);
+    const fallback = fallbackCwd ? jsonl({ type: "user", cwd: fallbackCwd }) : "";
+    const content = Buffer.from(filePath ? (contentsByPath[filePath] ?? fallback) : "", "utf-8");
+    const chunk = content.subarray(position, position + length);
+    chunk.copy(buffer, bufferOffset);
+    return chunk.length;
+  });
+}
+
 describe("transcript module", () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    mockSyncFiles({}, "/tmp");
   });
 
   afterEach(() => {
     vi.clearAllMocks();
+  });
+
+  describe("getTranscriptPath", () => {
+    it.each([
+      ["/tmp/project", "-tmp-project"],
+      ["/tmp/nested_workspace/sample_project", "-tmp-nested-workspace-sample-project"],
+      ["/tmp/project.with.dot", "-tmp-project-with-dot"],
+      ["/tmp/project with space", "-tmp-project-with-space"],
+      ["/tmp/already-hyphenated", "-tmp-already-hyphenated"],
+    ])("uses Claude's project key encoding for %s", (cwd, projectKey) => {
+      expect(getTranscriptPath("session-123", cwd)).toBe(`/home/user/.claude/projects/${projectKey}/session-123.jsonl`);
+    });
+
+    it("uses Claude's truncation and hash for project keys over 200 characters", () => {
+      const cwd = `/${"a".repeat(205)}`;
+      const projectKey = `-${"a".repeat(199)}-bn8w8e`;
+
+      expect(getTranscriptPath("session-123", cwd)).toBe(`/home/user/.claude/projects/${projectKey}/session-123.jsonl`);
+    });
+
+    it("uses the canonical cwd before encoding the project key", () => {
+      (realpathSync as any).mockImplementationOnce((candidate: string) =>
+        candidate === "/var/tmp/project" ? "/private/var/tmp/project" : candidate,
+      );
+
+      expect(getTranscriptPath("session-123", "/var/tmp/project")).toBe(
+        "/home/user/.claude/projects/-private-var-tmp-project/session-123.jsonl",
+      );
+    });
+
+    it("canonicalizes a missing workspace through its nearest existing ancestor", () => {
+      (realpathSync as any).mockImplementation((candidate: string) => {
+        if (candidate === "/var/tmp/deleted-project") throw new Error("ENOENT");
+        return candidate === "/var/tmp" ? "/private/var/tmp" : candidate;
+      });
+      try {
+        expect(getTranscriptPath("session-123", "/var/tmp/deleted-project")).toBe(
+          "/home/user/.claude/projects/-private-var-tmp-deleted-project/session-123.jsonl",
+        );
+      } finally {
+        (realpathSync as any).mockImplementation((candidate: string) => candidate);
+      }
+    });
+
+    it("honors CLAUDE_CONFIG_DIR", () => {
+      const previous = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = "/custom/claude";
+      try {
+        expect(getTranscriptPath("session-123", "/tmp/project")).toBe("/custom/claude/projects/-tmp-project/session-123.jsonl");
+      } finally {
+        if (previous === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previous;
+      }
+    });
   });
 
   describe("transcriptExists", () => {
@@ -55,17 +144,169 @@ describe("transcript module", () => {
       expect(existsSync).toHaveBeenCalledWith("/home/user/.claude/projects/-tmp/session-123.jsonl");
     });
 
-    it("returns true when file exists", () => {
+    it("returns true when file exists and its cwd matches", () => {
+      const transcript = "/home/user/.claude/projects/-tmp/session-123.jsonl";
       (existsSync as any).mockReturnValue(true);
+      mockSyncFiles({
+        [transcript]: jsonl({ type: "user", cwd: "/tmp", message: { content: "hello" } }),
+      });
 
       const result = transcriptExists("session-123", "/tmp");
 
       expect(result).toBe(true);
-      expect(existsSync).toHaveBeenCalled();
+      expect(openSync).toHaveBeenCalledWith(transcript, "r");
+      expect(closeSync).toHaveBeenCalled();
+    });
+
+    it("reads cwd metadata after a large first prompt", () => {
+      const transcript = "/home/user/.claude/projects/-tmp/session-123.jsonl";
+      (existsSync as any).mockReturnValue(true);
+      mockSyncFiles({
+        [transcript]: jsonl({
+          type: "user",
+          message: { content: "x".repeat(300 * 1024) },
+          cwd: "/tmp",
+        }),
+      });
+
+      expect(transcriptExists("session-123", "/tmp")).toBe(true);
+      expect(vi.mocked(readSync).mock.calls.length).toBeGreaterThan(4);
+    });
+
+    it("finds cwd metadata after a malformed JSONL line", () => {
+      const transcript = "/home/user/.claude/projects/-tmp/session-123.jsonl";
+      (existsSync as any).mockReturnValue(true);
+      mockSyncFiles({
+        [transcript]: `not-json {\n${jsonl({ type: "user", cwd: "/tmp", message: { content: "hello" } })}`,
+      });
+
+      expect(transcriptExists("session-123", "/tmp")).toBe(true);
+    });
+
+    it("uses the latest relocated cwd instead of the original cwd", () => {
+      const projectsDir = "/home/user/.claude/projects";
+      const transcript = `${projectsDir}/-legacy-project/session-123.jsonl`;
+      (existsSync as any).mockImplementation((candidate: string) => candidate === projectsDir || candidate === transcript);
+      (readdirSync as any).mockReturnValue(["-legacy-project"]);
+      mockSyncFiles({
+        [transcript]: jsonl(
+          { type: "user", cwd: "/tmp/original-project", message: { content: "hello" } },
+          { type: "relocated", relocatedCwd: "/tmp/current-project", sessionId: "session-123" },
+        ),
+      });
+
+      expect(transcriptExists("session-123", "/tmp/current-project")).toBe(true);
+      expect(transcriptExists("session-123", "/tmp/original-project")).toBe(false);
+    });
+
+    it("finds the matching cwd when the same UUID exists in multiple project directories", () => {
+      const projectsDir = "/home/user/.claude/projects";
+      const otherTranscript = `${projectsDir}/-other-project/session-123.jsonl`;
+      const matchingTranscript = `${projectsDir}/-legacy-project/session-123.jsonl`;
+      (existsSync as any).mockImplementation(
+        (candidate: string) => candidate === projectsDir || candidate === otherTranscript || candidate === matchingTranscript,
+      );
+      (readdirSync as any).mockReturnValue(["-other-project", "-legacy-project"]);
+      mockSyncFiles({
+        [otherTranscript]: jsonl({
+          type: "user",
+          cwd: "/tmp/another-project",
+          message: { content: "hello" },
+        }),
+        [matchingTranscript]: jsonl({
+          type: "user",
+          cwd: "/tmp/nested_workspace/sample_project",
+          message: { content: "hello" },
+        }),
+      });
+
+      expect(transcriptExists("session-123", "/tmp/nested_workspace/sample_project")).toBe(true);
+      expect(openSync).toHaveBeenCalledWith(matchingTranscript, "r");
+    });
+
+    it("reuses a validated fallback path without rescanning every project directory", () => {
+      const projectsDir = "/home/user/.claude/projects";
+      const transcript = `${projectsDir}/-legacy-project/cached-session.jsonl`;
+      (existsSync as any).mockImplementation((candidate: string) => candidate === projectsDir || candidate === transcript);
+      (readdirSync as any).mockReturnValue(["-legacy-project"]);
+      mockSyncFiles({
+        [transcript]: jsonl({ type: "user", cwd: "/tmp/cached-project", message: { content: "hello" } }),
+      });
+
+      expect(transcriptExists("cached-session", "/tmp/cached-project")).toBe(true);
+      expect(transcriptExists("cached-session", "/tmp/cached-project")).toBe(true);
+      expect(readdirSync).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not accept a same-key transcript whose cwd belongs to a colliding project", () => {
+      const projectsDir = "/home/user/.claude/projects";
+      const transcript = `${projectsDir}/-tmp-project-a/session-123.jsonl`;
+      (existsSync as any).mockImplementation((candidate: string) => candidate === projectsDir || candidate === transcript);
+      (readdirSync as any).mockReturnValue(["-tmp-project-a"]);
+      mockSyncFiles({
+        [transcript]: jsonl({
+          type: "user",
+          cwd: "/tmp/project a",
+          message: { content: "hello" },
+        }),
+      });
+
+      expect(transcriptExists("session-123", "/tmp/project+a")).toBe(false);
+    });
+
+    it("does not select a UUID transcript whose cwd belongs to another project", () => {
+      const projectsDir = "/home/user/.claude/projects";
+      const transcript = `${projectsDir}/-other-project/session-123.jsonl`;
+      (existsSync as any).mockImplementation((candidate: string) => candidate === projectsDir || candidate === transcript);
+      (readdirSync as any).mockReturnValue(["-other-project"]);
+      mockSyncFiles({
+        [transcript]: jsonl({
+          type: "user",
+          cwd: "/tmp/another-project",
+          message: { content: "hello" },
+        }),
+      });
+
+      expect(transcriptExists("session-123", "/tmp/target-project")).toBe(false);
+    });
+
+    it("ignores nested cwd strings when validating transcript metadata", () => {
+      const projectsDir = "/home/user/.claude/projects";
+      const transcript = `${projectsDir}/-other-project/session-123.jsonl`;
+      (existsSync as any).mockImplementation((candidate: string) => candidate === projectsDir || candidate === transcript);
+      (readdirSync as any).mockReturnValue(["-other-project"]);
+      mockSyncFiles({
+        [transcript]: jsonl({
+          type: "user",
+          cwd: "/tmp/another-project",
+          message: { content: [{ type: "text", text: '{"cwd":"/tmp/target-project"}' }] },
+        }),
+      });
+
+      expect(transcriptExists("session-123", "/tmp/target-project")).toBe(false);
     });
   });
 
   describe("loadTranscript", () => {
+    it("loads the cwd-matched transcript found by UUID fallback", async () => {
+      const projectsDir = "/home/user/.claude/projects";
+      const transcript = `${projectsDir}/-legacy-project/session-123.jsonl`;
+      const content = jsonl({
+        type: "user",
+        cwd: "/tmp/nested_workspace/sample_project",
+        message: { id: "u1", content: "hello" },
+      });
+      (existsSync as any).mockImplementation((candidate: string) => candidate === projectsDir || candidate === transcript);
+      (readdirSync as any).mockReturnValue(["-legacy-project"]);
+      mockSyncFiles({ [transcript]: content });
+      (readFile as any).mockResolvedValue(content);
+
+      const result = await loadTranscript("session-123", "/tmp/nested_workspace/sample_project");
+
+      expect(readFile).toHaveBeenCalledWith(transcript, "utf-8");
+      expect(result.messages).toHaveLength(1);
+    });
+
     it("returns empty result when file does not exist", async () => {
       (existsSync as any).mockReturnValue(false);
 
@@ -2718,6 +2959,17 @@ describe("transcript module", () => {
       (readdir as any).mockResolvedValue(["-tmp-bar", "-tmp-foo"]);
       const result = await findTranscriptFile("session-123");
       expect(result).toBe("/home/user/.claude/projects/-tmp-foo/session-123.jsonl");
+    });
+
+    it("returns null when the UUID is ambiguous across projects", async () => {
+      (existsSync as any).mockImplementation(
+        (candidate: string) => candidate === "/home/user/.claude/projects" || candidate.endsWith("/session-123.jsonl"),
+      );
+      (readdir as any).mockResolvedValue(["-tmp-one", "-tmp-two"]);
+
+      const result = await findTranscriptFile("session-123");
+
+      expect(result).toBeNull();
     });
 
     it("returns null when no project dir contains the file", async () => {

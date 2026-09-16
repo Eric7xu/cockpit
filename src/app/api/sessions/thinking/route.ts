@@ -2,19 +2,19 @@ import { NextRequest, NextResponse } from "next/server";
 import { validateSession } from "@/server/auth";
 import { debugLog } from "@/server/debug-logger";
 import { getSessionManager } from "@/server/singleton";
-import { checkNonAnthropicThinking, findTranscriptFile, getTranscriptPath, stripNonAnthropicThinking } from "@/server/transcript";
+import { checkNonAnthropicThinking, findTranscriptFile, resolveTranscriptPath, stripNonAnthropicThinking } from "@/server/transcript";
 
 function authenticate(req: NextRequest): boolean {
   const token = req.cookies.get("cockpit_session")?.value || req.headers.get("authorization")?.replace("Bearer ", "");
   return !!token && validateSession(token);
 }
 
-function resolveTranscriptPath(sessionId: string): string | null {
+async function resolveManagedTranscriptPath(sessionId: string): Promise<string | null> {
   const manager = getSessionManager();
   const cwd = manager.getSessionCwd(sessionId);
-  if (!cwd) return null;
+  if (!cwd) return findTranscriptFile(sessionId);
   const cliId = manager.getCliSessionId(sessionId) || sessionId;
-  return getTranscriptPath(cliId, cwd);
+  return resolveTranscriptPath(cliId, cwd);
 }
 
 export async function GET(req: NextRequest) {
@@ -27,7 +27,7 @@ export async function GET(req: NextRequest) {
     return NextResponse.json({ error: "sessionId required" }, { status: 400 });
   }
 
-  const filePath = resolveTranscriptPath(sessionId) || (await findTranscriptFile(sessionId));
+  const filePath = await resolveManagedTranscriptPath(sessionId);
   if (!filePath) {
     return NextResponse.json({ hasNonAnthropicThinking: false, count: 0, models: [] });
   }
@@ -47,7 +47,7 @@ export async function POST(req: NextRequest) {
     return NextResponse.json({ error: "sessionId required" }, { status: 400 });
   }
 
-  const filePath = resolveTranscriptPath(sessionId) || (await findTranscriptFile(sessionId));
+  const filePath = await resolveManagedTranscriptPath(sessionId);
   if (!filePath) {
     debugLog(`[strip] sessionId=${sessionId.slice(0, 8)} transcript not found`);
     return NextResponse.json({ error: "Transcript not found" }, { status: 404 });

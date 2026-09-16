@@ -1,8 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const mockWatch = vi.fn();
-const mockWatchFile = vi.fn();
-const mockUnwatchFile = vi.fn();
 const mockExistsSync = vi.fn();
 
 vi.mock("node:fs", async (importOriginal) => {
@@ -10,18 +8,18 @@ vi.mock("node:fs", async (importOriginal) => {
   return {
     ...actual,
     watch: mockWatch,
-    watchFile: mockWatchFile,
-    unwatchFile: mockUnwatchFile,
     existsSync: mockExistsSync,
   };
 });
 
 const mockLoadTranscript = vi.fn();
 const mockGetTranscriptPath = vi.fn().mockReturnValue("/tmp/test-transcript.jsonl");
+const mockResolveTranscriptPath = vi.fn().mockReturnValue(null);
 
 vi.mock("@/server/transcript", () => ({
   loadTranscript: mockLoadTranscript,
   getTranscriptPath: mockGetTranscriptPath,
+  resolveTranscriptPath: mockResolveTranscriptPath,
 }));
 
 describe("TranscriptWatcher", () => {
@@ -29,6 +27,7 @@ describe("TranscriptWatcher", () => {
     vi.resetModules();
     vi.clearAllMocks();
     vi.useFakeTimers();
+    mockResolveTranscriptPath.mockReset().mockReturnValue(null);
     mockLoadTranscript.mockResolvedValue({ messages: [], totalSize: 0, lastUsage: null });
   });
 
@@ -43,7 +42,7 @@ describe("TranscriptWatcher", () => {
     const watcher = new TranscriptWatcher("sess-1", "/tmp", vi.fn());
     watcher.start();
     expect(mockWatch).toHaveBeenCalled();
-    expect(mockWatchFile).not.toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(0);
     await watcher.stop();
   });
 
@@ -52,7 +51,7 @@ describe("TranscriptWatcher", () => {
     const { TranscriptWatcher } = await import("@/server/transcript-watcher");
     const watcher = new TranscriptWatcher("sess-1", "/tmp", vi.fn());
     watcher.start();
-    expect(mockWatchFile).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
     expect(mockWatch).not.toHaveBeenCalled();
     await watcher.stop();
   });
@@ -65,7 +64,7 @@ describe("TranscriptWatcher", () => {
     const { TranscriptWatcher } = await import("@/server/transcript-watcher");
     const watcher = new TranscriptWatcher("sess-1", "/tmp", vi.fn());
     watcher.start();
-    expect(mockWatchFile).toHaveBeenCalled();
+    expect(vi.getTimerCount()).toBe(1);
     await watcher.stop();
   });
 
@@ -154,32 +153,30 @@ describe("TranscriptWatcher", () => {
     await watcher.stop();
   });
 
-  it("stop cleans up watcher and unwatches poll", async () => {
+  it("stop cleans up the poll timer", async () => {
     mockExistsSync.mockReturnValue(false);
     const { TranscriptWatcher } = await import("@/server/transcript-watcher");
     const watcher = new TranscriptWatcher("sess-1", "/tmp", vi.fn());
     watcher.start();
+    expect(vi.getTimerCount()).toBe(1);
+
     await watcher.stop();
-    expect(mockUnwatchFile).toHaveBeenCalled();
+
+    expect(vi.getTimerCount()).toBe(0);
   });
 
-  it("poll callback upgrades to inotify when file appears", async () => {
+  it("polling resolves and watches a transcript created at a fallback path", async () => {
     mockExistsSync.mockReturnValue(false);
-    let pollCallback: () => void;
-    mockWatchFile.mockImplementation((_path: string, _opts: unknown, cb: () => void) => {
-      pollCallback = cb;
-    });
+    mockResolveTranscriptPath.mockReturnValueOnce(null).mockReturnValue("/tmp/redirected/session.jsonl");
     mockWatch.mockReturnValue({ close: vi.fn() });
 
     const { TranscriptWatcher } = await import("@/server/transcript-watcher");
     const watcher = new TranscriptWatcher("sess-1", "/tmp", vi.fn());
     watcher.start();
+    await vi.advanceTimersByTimeAsync(500);
 
-    mockExistsSync.mockReturnValue(true);
-    pollCallback!();
-
-    expect(mockUnwatchFile).toHaveBeenCalled();
-    expect(mockWatch).toHaveBeenCalled();
+    expect(mockResolveTranscriptPath).toHaveBeenLastCalledWith("sess-1", "/tmp");
+    expect(mockWatch).toHaveBeenCalledWith("/tmp/redirected/session.jsonl", expect.any(Function));
     await watcher.stop();
   });
 });

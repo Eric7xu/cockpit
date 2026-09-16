@@ -1,5 +1,8 @@
 import { spawn } from "node:child_process";
 import { EventEmitter } from "node:events";
+import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
 vi.mock("node:child_process", () => ({
@@ -4515,6 +4518,44 @@ describe("SessionManager", () => {
       (manager as any).spawnProcess(s, session.id);
       const args = mockSpawn.mock.calls[mockSpawn.mock.calls.length - 1][1] as string[];
       expect(args).toContain("--session-id");
+    });
+
+    it("selects final CLI flags from transcripts in an isolated Claude config", async () => {
+      const root = await mkdtemp(path.join(tmpdir(), "cockpit-resume-resolution-"));
+      const configDir = path.join(root, "claude");
+      const cwd = path.join(root, "nested_workspace", "sample_project");
+      const previousConfigDir = process.env.CLAUDE_CONFIG_DIR;
+      process.env.CLAUDE_CONFIG_DIR = configDir;
+      await mkdir(cwd, { recursive: true });
+
+      const transcriptModule = await import("@/server/transcript");
+      const actualTranscript = await vi.importActual<typeof import("@/server/transcript")>("@/server/transcript");
+      vi.mocked(transcriptModule.transcriptExists).mockImplementation(actualTranscript.transcriptExists);
+
+      try {
+        const existing = manager.createSession(cwd);
+        const existingState = (manager as any).sessions.get(existing.id)!;
+        const transcriptPath = actualTranscript.getTranscriptPath(existingState.cliSessionId, cwd);
+        await mkdir(path.dirname(transcriptPath), { recursive: true });
+        await writeFile(transcriptPath, `${JSON.stringify({ type: "user", message: { content: "hello" }, cwd })}\n`, "utf-8");
+
+        (manager as any).spawnProcess(existingState, existing.id);
+        let args = vi.mocked(spawn).mock.calls.at(-1)?.[1] as string[];
+        expect(args).toContain("--resume");
+        expect(args).not.toContain("--session-id");
+
+        const fresh = manager.createSession(cwd);
+        const freshState = (manager as any).sessions.get(fresh.id)!;
+        (manager as any).spawnProcess(freshState, fresh.id);
+        args = vi.mocked(spawn).mock.calls.at(-1)?.[1] as string[];
+        expect(args).toContain("--session-id");
+        expect(args).not.toContain("--resume");
+      } finally {
+        vi.mocked(transcriptModule.transcriptExists).mockReturnValue(false);
+        if (previousConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
+        else process.env.CLAUDE_CONFIG_DIR = previousConfigDir;
+        await rm(root, { recursive: true, force: true });
+      }
     });
 
     it("passes model flag when info.model is set", () => {

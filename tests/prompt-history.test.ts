@@ -14,7 +14,7 @@ let dir: string;
 let transcriptPath: string;
 
 function userLine(text: string): string {
-  return `${JSON.stringify({ type: "user", message: { content: text } })}\n`;
+  return `${JSON.stringify({ type: "user", message: { content: text }, cwd: CWD })}\n`;
 }
 
 function noiseLine(): string {

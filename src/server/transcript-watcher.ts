@@ -1,24 +1,24 @@
-import { existsSync, type FSWatcher, unwatchFile, watch, watchFile } from "node:fs";
+import { existsSync, type FSWatcher, watch } from "node:fs";
 import type { ChatMessage } from "@/types";
-import { getTranscriptPath, loadTranscript } from "./transcript";
+import { getTranscriptPath, loadTranscript, resolveTranscriptPath } from "./transcript";
 
 const DEBOUNCE_MS = 250;
 const POLL_INTERVAL_MS = 500;
 
 export class TranscriptWatcher {
   private watcher: FSWatcher | null = null;
-  private polling = false;
+  private pollTimer: ReturnType<typeof setInterval> | null = null;
   private timer: ReturnType<typeof setTimeout> | null = null;
   private lastSize = 0;
   private stopped = false;
-  private readonly filePath: string;
+  private filePath: string;
 
   constructor(
     private readonly sessionId: string,
     private readonly cwd: string,
     private readonly onUpdate: (messages: ChatMessage[], lastUsage: { used: number; total: number } | null) => void,
   ) {
-    this.filePath = getTranscriptPath(sessionId, cwd);
+    this.filePath = resolveTranscriptPath(sessionId, cwd) ?? getTranscriptPath(sessionId, cwd);
   }
 
   start(): void {
@@ -35,13 +35,13 @@ export class TranscriptWatcher {
       clearTimeout(this.timer);
       this.timer = null;
     }
+    if (this.pollTimer) {
+      clearInterval(this.pollTimer);
+      this.pollTimer = null;
+    }
     if (this.watcher) {
       this.watcher.close();
       this.watcher = null;
-    }
-    if (this.polling) {
-      unwatchFile(this.filePath);
-      this.polling = false;
     }
     await this.reload();
   }
@@ -55,16 +55,19 @@ export class TranscriptWatcher {
   }
 
   private watchWithPoll(): void {
-    this.polling = true;
-    watchFile(this.filePath, { interval: POLL_INTERVAL_MS }, () => {
+    if (this.pollTimer) return;
+    this.pollTimer = setInterval(() => {
       if (this.stopped) return;
-      if (!this.watcher && existsSync(this.filePath)) {
-        unwatchFile(this.filePath);
-        this.polling = false;
-        this.watchWithInotify();
+      const resolved = resolveTranscriptPath(this.sessionId, this.cwd);
+      if (!resolved) return;
+      this.filePath = resolved;
+      if (this.pollTimer) {
+        clearInterval(this.pollTimer);
+        this.pollTimer = null;
       }
+      this.watchWithInotify();
       this.scheduleReload();
-    });
+    }, POLL_INTERVAL_MS);
   }
 
   private scheduleReload(): void {

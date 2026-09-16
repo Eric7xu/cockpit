@@ -2,7 +2,7 @@ import { existsSync } from "node:fs";
 import { readdir, readFile } from "node:fs/promises";
 import path from "node:path";
 import type { ChatMessage } from "@/types";
-import { getTranscriptPath, loadTranscriptFileAbs } from "./transcript";
+import { getTranscriptPath, loadTranscriptFileAbs, resolveTranscriptPath } from "./transcript";
 
 /**
  * Subagent transcripts (CLI 2.1.x). Each Task/Agent subagent writes its own
@@ -22,7 +22,8 @@ export interface SubagentMeta {
 
 /** `.../projects/<projectKey>/<cliSessionId>/subagents`. */
 function subagentsDir(cliSessionId: string, cwd: string): string {
-  return path.join(path.dirname(getTranscriptPath(cliSessionId, cwd)), cliSessionId, "subagents");
+  const transcriptPath = resolveTranscriptPath(cliSessionId, cwd) ?? getTranscriptPath(cliSessionId, cwd);
+  return path.join(path.dirname(transcriptPath), cliSessionId, "subagents");
 }
 
 /**
